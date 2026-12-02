@@ -6,6 +6,7 @@ package netctx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -158,6 +159,150 @@ func TestWriteClosed(t *testing.T) {
 	n, err := c.WriteContext(context.Background(), b)
 	assert.ErrorIs(t, err, ErrClosing)
 	assert.Empty(t, n)
+}
+
+func TestConnAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// connAddrMock panics if the canceled call reaches Read or Write.
+	c := NewConn(&connAddrMock{})
+	n, err := c.ReadContext(ctx, make([]byte, 1))
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, n)
+
+	n, err = c.WriteContext(ctx, []byte{1})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, n)
+}
+
+func TestWritePartialCancel(t *testing.T) {
+	ca, cb := net.Pipe()
+	defer func() {
+		_ = ca.Close()
+		_ = cb.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = cb.Read(make([]byte, 2))
+		cancel()
+	}()
+
+	c := NewConn(ca)
+	n, err := c.WriteContext(ctx, make([]byte, 100))
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 2, n)
+
+	// The deadline is reset, so the next write goes through.
+	go func() {
+		_, _ = io.ReadFull(cb, make([]byte, 3))
+	}()
+	n, err = c.WriteContext(context.Background(), []byte{1, 2, 3})
+	assert.NoError(t, err)
+	assert.Equal(t, 3, n)
+}
+
+type badDeadlineStreamConn struct {
+	net.Conn
+}
+
+func (c *badDeadlineStreamConn) SetReadDeadline(time.Time) error {
+	return errSetDeadline
+}
+
+func (c *badDeadlineStreamConn) SetWriteDeadline(time.Time) error {
+	return errSetDeadline
+}
+
+func TestConnSetDeadlineErr(t *testing.T) {
+	for _, operation := range []string{readOperation, writeOperation} {
+		t.Run(operation, func(t *testing.T) {
+			ca, _ := net.Pipe()
+			c := NewConn(&badDeadlineStreamConn{Conn: ca})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+
+			var err error
+			if operation == readOperation {
+				_, err = c.ReadContext(ctx, make([]byte, 100))
+			} else {
+				_, err = c.WriteContext(ctx, make([]byte, 100))
+			}
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.NotErrorIs(t, err, errSetDeadline)
+		})
+	}
+}
+
+type errorConn struct {
+	net.Conn
+	cancel      context.CancelFunc
+	deadlineSet chan struct{}
+	deadlines   []time.Time
+}
+
+func (c *errorConn) Read([]byte) (int, error) {
+	if c.cancel != nil {
+		c.cancel()
+		<-c.deadlineSet
+	}
+
+	return 1, nil
+}
+
+func (c *errorConn) Write([]byte) (int, error) {
+	return c.Read(nil)
+}
+
+func (c *errorConn) SetReadDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	if !deadline.IsZero() && c.deadlineSet != nil {
+		close(c.deadlineSet)
+	}
+
+	return nil
+}
+
+func (c *errorConn) SetWriteDeadline(deadline time.Time) error {
+	return c.SetReadDeadline(deadline)
+}
+
+func TestConnDeadlineCleanup(t *testing.T) {
+	for _, operation := range []string{readOperation, writeOperation} {
+		for _, canceledDuringIO := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/canceled during IO %v", operation, canceledDuringIO), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				underlying := &errorConn{}
+				if canceledDuringIO {
+					underlying.cancel = cancel
+					underlying.deadlineSet = make(chan struct{})
+				}
+				c := NewConn(underlying)
+				var n int
+				var err error
+				if operation == readOperation {
+					n, err = c.ReadContext(ctx, make([]byte, 1))
+				} else {
+					n, err = c.WriteContext(ctx, []byte{1})
+				}
+				// I/O that completed is reported even when the context ends during it.
+				assert.Equal(t, 1, n)
+				assert.NoError(t, err)
+				if canceledDuringIO {
+					assert.Equal(t, []time.Time{veryOld, {}}, underlying.deadlines)
+				} else {
+					assert.Empty(t, underlying.deadlines)
+				}
+			})
+		}
+	}
 }
 
 // Test for TestLocalAddrAndRemoteAddr.

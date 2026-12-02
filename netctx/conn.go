@@ -9,8 +9,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -65,7 +65,7 @@ func NewConn(netConn net.Conn) Conn {
 
 // ReadContext reads data from the connection.
 // Unlike net.Conn.Read(), the provided context is used to control timeout.
-func (c *conn) ReadContext(ctx context.Context, b []byte) (int, error) { //nolint:cyclop
+func (c *conn) ReadContext(ctx context.Context, b []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
@@ -74,46 +74,19 @@ func (c *conn) ReadContext(ctx context.Context, b []byte) (int, error) { //nolin
 		return 0, net.ErrClosed
 	default:
 	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	var errSetDeadline atomic.Value
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		select {
-		case <-ctx.Done():
-			// context canceled
-			if err := c.nextConn.SetReadDeadline(veryOld); err != nil {
-				errSetDeadline.Store(err)
-
-				return
-			}
-			<-done
-			if err := c.nextConn.SetReadDeadline(time.Time{}); err != nil {
-				errSetDeadline.Store(err)
-			}
-		case <-done:
-		}
-	}()
-
+	stop := cancelOnDone(ctx, c.nextConn, c.nextConn.SetReadDeadline)
 	n, err := c.nextConn.Read(b)
 
-	close(done)
-	wg.Wait()
-	if e := ctx.Err(); e != nil && n == 0 {
-		err = e
-	}
-	if err2, ok := errSetDeadline.Load().(error); ok && err == nil && err2 != nil {
-		err = err2
-	}
-
-	return n, err
+	return n, stop(n, err)
 }
 
 // WriteContext writes data to the connection.
 // Unlike net.Conn.Write(), the provided context is used to control timeout.
-func (c *conn) WriteContext(ctx context.Context, b []byte) (int, error) { //nolint:cyclop
+func (c *conn) WriteContext(ctx context.Context, b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -122,41 +95,58 @@ func (c *conn) WriteContext(ctx context.Context, b []byte) (int, error) { //noli
 		return 0, ErrClosing
 	default:
 	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	var errSetDeadline atomic.Value
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		select {
-		case <-ctx.Done():
-			// context canceled
-			if err := c.nextConn.SetWriteDeadline(veryOld); err != nil {
-				errSetDeadline.Store(err)
-
-				return
-			}
-			<-done
-			if err := c.nextConn.SetWriteDeadline(time.Time{}); err != nil {
-				errSetDeadline.Store(err)
-			}
-		case <-done:
-		}
-	}()
-
+	stop := cancelOnDone(ctx, c.nextConn, c.nextConn.SetWriteDeadline)
 	n, err := c.nextConn.Write(b)
 
-	close(done)
-	wg.Wait()
-	if e := ctx.Err(); e != nil && n == 0 {
-		err = e
-	}
-	if err2, ok := errSetDeadline.Load().(error); ok && err == nil && err2 != nil {
-		err = err2
-	}
+	return n, stop(n, err)
+}
 
-	return n, err
+// cancelOnDone moves the deadline into the past once ctx is done, so a
+// blocked call returns. The returned function undoes that after the call
+// and picks the error to report.
+func cancelOnDone(
+	ctx context.Context, nextConn net.Conn, setDeadline func(time.Time) error,
+) func(int, error) error {
+	var wg sync.WaitGroup
+	var canceled, closed bool
+	wg.Add(1)
+	// Preserve existing deadlines until the context actually cancels the operation.
+	detachDeadline := context.AfterFunc(ctx, func() {
+		defer wg.Done()
+		canceled = true
+		if err := setDeadline(veryOld); err != nil {
+			// Close instead of leaving the call blocked. c.Close would
+			// deadlock here because it waits for the I/O lock.
+			_ = nextConn.Close()
+			closed = true
+		}
+	})
+
+	return func(n int, err error) error {
+		var setDeadlineErr error
+		if !detachDeadline() {
+			wg.Wait()
+			if !closed {
+				setDeadlineErr = setDeadline(time.Time{})
+			}
+		}
+
+		// Preserve I/O that has already made progress, but report a partial
+		// transfer cut short by the cancellation as the context error.
+		if ctxErr := ctx.Err(); ctxErr != nil && (n == 0 || canceled && errors.Is(err, os.ErrDeadlineExceeded)) {
+			err = ctxErr
+		}
+
+		if setDeadlineErr != nil {
+			err = errors.Join(err, setDeadlineErr)
+		}
+
+		return err
+	}
 }
 
 // Close closes the connection.
